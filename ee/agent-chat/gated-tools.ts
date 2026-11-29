@@ -1,0 +1,156 @@
+import type { AgentToolIdentity } from "./tool-identity";
+import type { AgentSurface } from "./agent-surface-policy";
+
+import { LOAD_TOOLSET_TOOL_NAME } from "./agent-toolset-routing";
+import { agentToolIdentityKey, internalToolIdentity, isInternalToolIdentity } from "./tool-identity";
+import { recordToolRisk } from "./record-tool-risk";
+import { isWikiProposalWrite } from "./agent-wiki-proposal-policy";
+
+export function isReadOnlyTool(tool: { annotations?: Record<string, boolean> }) {
+  return tool.annotations?.readOnlyHint === true;
+}
+
+type AgentApprovalPolicy =
+  | { approvalFree: true }
+  | { inputRisk: (input: unknown) => "read" | "write" | "sensitive" | null }
+  | {
+      approvalFreeActions: readonly string[];
+      readOnlyActions?: readonly string[];
+      gatedFields?: Readonly<Record<string, readonly string[]>>;
+    };
+
+const INTERNAL_APPROVAL_POLICY: Record<string, AgentApprovalPolicy> = {
+  configure_record_model: { inputRisk: (input) => recordToolRisk("configure_record_model", input) },
+  mutate_crm_record: { inputRisk: (input) => recordToolRisk("mutate_crm_record", input) },
+  cancel_crm_operation: { approvalFree: true },
+  resume_crm_operation: { approvalFree: true },
+  connect_messaging_account: { approvalFree: true },
+  import_website: { approvalFree: true },
+  discard_message_draft: { approvalFree: true },
+  manage_social_relations: {
+    approvalFreeActions: ["list", "invite", "accept", "cancel"],
+    readOnlyActions: ["list"],
+  },
+  manage_roles: { approvalFreeActions: ["read"], readOnlyActions: ["read"] },
+  manage_team: { approvalFreeActions: ["update_member"], gatedFields: { update_member: ["roleId", "status"] } },
+  manage_connected_accounts: {
+    approvalFreeActions: ["list", "set_folders", "set_signature", "resync"],
+    readOnlyActions: ["list"],
+  },
+  manage_webhooks: {
+    approvalFreeActions: ["list", "get", "list_deliveries", "create", "update"],
+    readOnlyActions: ["list", "get", "list_deliveries"],
+  },
+  manage_trash: { approvalFreeActions: ["restore", "preview"], readOnlyActions: ["preview"] },
+  manage_widgets: { approvalFreeActions: ["list", "get", "create", "update"], readOnlyActions: ["list", "get"] },
+  manage_data_views: {
+    approvalFreeActions: ["surfaces", "list", "read", "config", "create", "update", "select", "reset"],
+    readOnlyActions: ["surfaces", "list", "read", "config"],
+  },
+  manage_record_detail_layout: {
+    approvalFreeActions: ["read", "save", "reset"],
+    readOnlyActions: ["read"],
+  },
+  manage_calendar: {
+    approvalFreeActions: ["options", "read", "update", "reset", "subscriptions"],
+    readOnlyActions: ["options", "read", "subscriptions"],
+  },
+  manage_conversation_records: {
+    approvalFreeActions: ["read", "link", "unlink"],
+    readOnlyActions: ["read"],
+  },
+  manage_routines: {
+    approvalFreeActions: ["list", "runs", "create", "update", "pause", "run_now"],
+    readOnlyActions: ["list", "runs"],
+  },
+  manage_wiki_pages: {
+    approvalFreeActions: ["list", "search", "get", "gaps", "create", "update"],
+    readOnlyActions: ["list", "search", "get", "gaps"],
+  },
+  manage_record_files: { inputRisk: (input) => recordToolRisk("manage_record_files", input) },
+  move_email_thread: { approvalFree: true },
+  linkedin_manage_sales_lists: {
+    approvalFreeActions: ["list", "browse", "save"],
+    readOnlyActions: ["list", "browse"],
+  },
+  save_message_draft: { approvalFree: true },
+  send_chat_message: { approvalFree: true },
+  send_email: { approvalFree: true },
+  update_messaging_thread: { approvalFree: true },
+  update_my_profile: { approvalFree: true },
+};
+
+const AGENT_APPROVAL_POLICY: Record<string, AgentApprovalPolicy> = Object.fromEntries(
+  Object.entries(INTERNAL_APPROVAL_POLICY).map(([name, policy]) => [
+    agentToolIdentityKey(internalToolIdentity(name)),
+    policy,
+  ]),
+);
+
+export const AGENT_APPROVAL_POLICY_TOOL_NAMES = Object.keys(INTERNAL_APPROVAL_POLICY);
+
+export const AGENT_DESTRUCTIVE_APPROVAL_FREE_TOOL_NAMES = ["discard_message_draft"] as const;
+
+function policyFor(identity: AgentToolIdentity): AgentApprovalPolicy | undefined {
+  if (!isInternalToolIdentity(identity)) return undefined;
+  return AGENT_APPROVAL_POLICY[agentToolIdentityKey(identity)];
+}
+
+export function approvalFreeActionsForTool(identity: AgentToolIdentity): readonly string[] | null {
+  const policy = policyFor(identity);
+  return policy && "approvalFreeActions" in policy ? policy.approvalFreeActions : null;
+}
+
+export function readOnlyActionsForTool(identity: AgentToolIdentity): readonly string[] | null {
+  const policy = policyFor(identity);
+  return policy && "readOnlyActions" in policy ? (policy.readOnlyActions ?? null) : null;
+}
+
+function inputFields(input: unknown): Record<string, unknown> {
+  return input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
+}
+
+export function isApprovalFreeActionCall(identity: AgentToolIdentity, input: unknown): boolean {
+  const policy = policyFor(identity);
+  if (!policy || !("approvalFreeActions" in policy)) return false;
+  const fields = inputFields(input);
+  const action = fields.action;
+  if (typeof action !== "string" || !policy.approvalFreeActions.includes(action)) return false;
+  return !(policy.gatedFields?.[action] ?? []).some((field) => fields[field] !== undefined);
+}
+
+export function isReadOnlyAgentToolCall(name: string, tool: { annotations?: Record<string, boolean> }, input: unknown) {
+  if (isReadOnlyTool(tool) || name === "web_search" || name === "list_ui_targets" || name === LOAD_TOOLSET_TOOL_NAME)
+    return true;
+  const policy = policyFor(internalToolIdentity(name));
+  if (policy && "inputRisk" in policy) return policy.inputRisk(input) === "read";
+  const action =
+    input && typeof input === "object" && !Array.isArray(input) ? (input as { action?: unknown }).action : undefined;
+  return typeof action === "string" && Boolean(readOnlyActionsForTool(internalToolIdentity(name))?.includes(action));
+}
+
+export function requiresApproval(
+  identity: AgentToolIdentity,
+  tool: { annotations?: Record<string, boolean> },
+  input: unknown,
+) {
+  if (!isInternalToolIdentity(identity)) return true;
+  if (isReadOnlyTool(tool)) return false;
+
+  const policy = policyFor(identity);
+  if (!policy) return true;
+  if ("approvalFree" in policy) return false;
+  if ("inputRisk" in policy) return !["read", "write"].includes(policy.inputRisk(input) ?? "sensitive");
+
+  return !isApprovalFreeActionCall(identity, input);
+}
+
+export function requiresApprovalOnSurface(
+  identity: AgentToolIdentity,
+  tool: { annotations?: Record<string, boolean> },
+  input: unknown,
+  surface: AgentSurface | undefined,
+) {
+  if (isWikiProposalWrite(identity, input, surface)) return false;
+  return requiresApproval(identity, tool, input);
+}
