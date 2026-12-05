@@ -1,0 +1,1 @@
+export const ACTIVITY_RELATED_RECORD_LIMIT = 3;
