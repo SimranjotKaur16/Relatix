@@ -1,0 +1,123 @@
+import { SystemInteractor } from "@/core/decorators/system-interactor.decorator";
+import { Enforce } from "@/core/decorators/enforce.decorator";
+
+import { z } from "zod";
+import * as Sentry from "@sentry/node";
+
+import { WEBHOOK_REPROCESS_MAX_ATTEMPTS, type WebhookEventRepo } from "./webhook-event.repo";
+import type { UnipileWebhookEnvelope } from "../unipile.schema";
+
+import { UnipileWebhookEnvelopeSchema } from "../unipile.schema";
+import { DeferredWebhookError, UnmappableWebhookPayloadError } from "@/core/errors/app-errors";
+import { isUnipileDisconnectedAccount, isUnipileProviderUnprocessable, isUnipileTimeout } from "../messaging.service";
+import { UnipileRequestError } from "../unipile-request-error";
+
+export type UnipileWebhookHandlerMap = Partial<
+  Record<string, { invoke(envelope: UnipileWebhookEnvelope): Promise<void> }>
+>;
+
+const Schema = z.object({ id: z.uuid() });
+type ProcessUnipileWebhookPayload = z.infer<typeof Schema>;
+
+function isRetryableUnipileWebhookError(err: unknown): boolean {
+  return (
+    err instanceof UnipileRequestError &&
+    (err.status === 429 || (err.status === 500 && err.errorType === "api/internal_error"))
+  );
+}
+
+@SystemInteractor
+export class ProcessUnipileWebhookInteractor {
+  constructor(
+    private events: WebhookEventRepo,
+    private handlers: UnipileWebhookHandlerMap,
+  ) {}
+
+  @Enforce(Schema)
+  async invoke({ id }: ProcessUnipileWebhookPayload): Promise<void> {
+    const row = await this.events.findWebhookEventByIdOrThrowUnscoped(id);
+    if (row.processed) return;
+
+    const parsed = UnipileWebhookEnvelopeSchema.safeParse(row.payload);
+
+    if (!parsed.success) {
+      Sentry.captureException(parsed.error, { tags: { webhookEventId: id } });
+      await this.events.markWebhookEventFailedUnscoped({ id, error: parsed.error.message, terminal: true });
+
+      return;
+    }
+
+    const envelope = parsed.data;
+    const handler = this.handlers[envelope.type];
+    if (!handler) {
+      Sentry.captureMessage(`Unipile v2 webhook: unhandled event type "${envelope.type}"`, {
+        tags: { webhookEventId: id, eventType: envelope.type },
+      });
+      await this.events.markWebhookEventFailedUnscoped({
+        id,
+        error: `Unhandled event type: ${envelope.type}`,
+        terminal: true,
+      });
+
+      return;
+    }
+
+    try {
+      await handler.invoke(envelope);
+      await this.events.markWebhookEventProcessedUnscoped(id);
+    } catch (err) {
+      if (err instanceof UnmappableWebhookPayloadError) {
+        await this.events.markWebhookEventFailedUnscoped({
+          id,
+          error: err.message,
+          terminal: true,
+          unipileMessageId: err.unipileMessageId,
+        });
+
+        return;
+      }
+
+      if (err instanceof DeferredWebhookError) {
+        await this.markRetryableFailure({ id, eventType: envelope.type, err });
+
+        return;
+      }
+
+      if (isUnipileDisconnectedAccount(err)) {
+        await this.events.markWebhookEventFailedUnscoped({ id, error: err.message, terminal: true });
+
+        return;
+      }
+
+      if (isUnipileTimeout(err) || isUnipileProviderUnprocessable(err) || isRetryableUnipileWebhookError(err)) {
+        await this.markRetryableFailure({ id, eventType: envelope.type, err });
+
+        return;
+      }
+
+      Sentry.captureException(err, { tags: { webhookEventId: id, eventType: envelope.type } });
+      await this.events.markWebhookEventFailedUnscoped({
+        id,
+        error: err instanceof Error ? err.message : String(err),
+        terminal: err instanceof z.ZodError,
+      });
+    }
+  }
+
+  private async markRetryableFailure(args: { id: string; eventType: string; err: unknown }): Promise<void> {
+    const result = await this.events.markWebhookEventFailedUnscoped({
+      id: args.id,
+      error: args.err instanceof Error ? args.err.message : String(args.err),
+      terminal: false,
+    });
+    if (result.attemptCount !== WEBHOOK_REPROCESS_MAX_ATTEMPTS) return;
+
+    Sentry.captureException(args.err, {
+      tags: {
+        eventType: args.eventType,
+        webhookEventId: args.id,
+        webhookRetryExhausted: "true",
+      },
+    });
+  }
+}
