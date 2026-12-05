@@ -1,0 +1,66 @@
+import { CustomErrorCode } from "@/core/validation/validation.types";
+import { fail, failUnavailable } from "@/core/validation/interactor-failure-server";
+import type { Data, Validated } from "@/core/validation/validation.utils";
+
+import type { MessagingService } from "../messaging.service";
+import type { FindUsableAccountRepo } from "../persistence/find-usable-account.repo";
+import type { SalesCompanyPage } from "./sales-navigator.schema";
+import type { EntitlementService } from "@/ee/subscription/entitlement.service";
+
+import { z } from "zod";
+
+import { Resource, MessagingProvider } from "@/generated/prisma";
+
+import { TenantInteractor } from "@/core/decorators/tenant-interactor.decorator";
+import { Validate } from "@/core/decorators/validate.decorator";
+import { ValidateOutput } from "@/core/decorators/validate-output.decorator";
+import { AuthenticatedInteractor } from "@/core/base/authenticated-interactor";
+import { retryAfterPhrase } from "../retry-after.server";
+import { SalesCompanyFiltersSchema, SalesCompanyPageSchema } from "./sales-navigator.schema";
+
+export const LinkedinSearchSalesCompaniesSchema = z.object({
+  connectedAccountId: z.uuid(),
+  filters: SalesCompanyFiltersSchema.optional(),
+  offset: z.number().int().min(0).optional(),
+  limit: z.number().int().min(1).max(100).default(10),
+});
+type LinkedinSearchSalesCompaniesData = Data<typeof LinkedinSearchSalesCompaniesSchema>;
+
+@TenantInteractor({ resource: Resource.inboxMessages, read: true })
+export class LinkedinSearchSalesCompaniesInteractor extends AuthenticatedInteractor<
+  LinkedinSearchSalesCompaniesData,
+  SalesCompanyPage
+> {
+  constructor(
+    private accountRepo: FindUsableAccountRepo,
+    private messagingService: MessagingService,
+    private entitlements: EntitlementService,
+  ) {
+    super();
+  }
+
+  @Validate(LinkedinSearchSalesCompaniesSchema)
+  @ValidateOutput(SalesCompanyPageSchema)
+  async invoke(data: LinkedinSearchSalesCompaniesData): Validated<SalesCompanyPage> {
+    const denied = await this.entitlements.require("messaging");
+    if (denied) return denied;
+
+    const account = await this.accountRepo.findUsableAccountByIdOrThrow(data.connectedAccountId);
+
+    if (account.provider !== MessagingProvider.linkedin)
+      return fail(CustomErrorCode.salesNavigatorRequiresLinkedin, [], { provider: account.provider });
+
+    if (account.linkedinProducts.length > 0 && !account.linkedinProducts.includes("sales_navigator"))
+      return failUnavailable(CustomErrorCode.salesNavigatorNotAvailable);
+
+    const res = await this.messagingService.searchSalesCompanies({
+      accountId: account.unipileAccountId,
+      filters: data.filters,
+      offset: data.offset,
+      limit: data.limit,
+    });
+    if (!res.ok) return fail(res.error, [], { retryAfter: await retryAfterPhrase(res.retryAfterSeconds) });
+
+    return { ok: true as const, data: res.data };
+  }
+}
